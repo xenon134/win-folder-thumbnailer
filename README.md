@@ -2,56 +2,70 @@
 
 Windows-Explorer-style folder previews for Thunar (and any other
 Thumbnailer1 client): an open folder, tinted to match your icon theme, with
-1–3 of the folder's own photos sticking out of it.
+up to 3 of its children sticking out of it — photos, PDF pages, or file
+icons, whichever Thunar itself would show for those children. **Any**
+folder with at least one file or subfolder gets a preview.
 
 ![Previews rendered by win-folder-thumbnailer](screenshots/grid.png)
 
+![PDF, icon, nested-folder and photo previews](screenshots/grid-2.png)
+
 Individual renders: [1 image](screenshots/preview-1-image.png) ·
 [2 images](screenshots/preview-2-images.png) ·
-[3 images](screenshots/preview-3-images.png)
+[3 images](screenshots/preview-3-images.png) ·
+[PDF](screenshots/preview-pdf.png) ·
+[file icons](screenshots/preview-icons.png) ·
+[nested folders](screenshots/preview-nested-folders.png)
 
 ## Features
 
 - Windows Explorer-style composition: procedurally drawn open folder
-  (back panel with tab + front flap), 1–3 child thumbnails perspective-warped
-  between them at increasing tilt, with soft shadows and rounded corners.
+  (back panel with tab + front flap), up to 3 child representations
+  perspective-warped between them at increasing tilt, with soft shadows
+  and rounded corners.
 - Folder tint sampled automatically from the current GTK icon theme's
   folder icon (median opaque colour), so it follows theme changes.
-- Child selection, in order:
+- **Any folder with ≥1 direct child previews.** Selection:
   1. Manual override image: `.folder_thumb.png/.jpg`, `folder.jpg/png`,
-     `.folder.jpg/png`, `cover.jpg/png`, `.cover.jpg/png`
-  2. Direct child media files, sorted case-insensitively by name
-     (images and videos interleaved)
-  3. Recursive fallback: first subfolder (BFS, depth ≤ 2) containing media
-- Reuses existing thumbnails from `~/.cache/thumbnails` when they are fresh
-  (cache mtime ≥ source mtime); otherwise requests them from the thumbnail
-  service over D-Bus (`org.freedesktop.thumbnails.Thumbnailer1`, background
-  scheduler) and waits up to a configurable timeout.
-- Decode fallback if no cached/requested thumbnail exists: Pillow
-  (EXIF-transposed) for images, ImageMagick for formats Pillow can't open,
-  FFmpeg first/second frame for videos.
-- Hidden files are skipped; folders inside the thumbnail cache itself are
-  refused; directory scans are capped so huge/slow folders fail fast.
+     `.folder.jpg/png`, `cover.jpg/png`, `.cover.jpg/png` (single tile)
+  2. Otherwise a seeded shuffle of the direct children (seed = hash of the
+     folder *name*), files shuffled separately from subfolders.
+     Tiles are filled from shuffled **files first** (de-duplicated by
+     representation), then from **subfolders as folder icons only** —
+     subfolder contents are never traversed — then back-filled with
+     duplicates, so the tile count is always
+     `min(max_images, direct children)` (barring failures/manual override).
+- Each tile mirrors Thunar's own icon for that child:
+  1. fresh thumbnail from `~/.cache/thumbnails` (any file type), else
+  2. thumbnail requested from the system thumbnail service over D-Bus
+     (`org.freedesktop.thumbnails.Thumbnailer1`, background scheduler;
+     MIME types from Gio, only types the service claims to support;
+     first `request_limit` shuffled files, configurable timeout), else
+  3. the child's themed file icon (Gio `standard::icon` resolved in the
+     current icon theme; trimmed, transparent, letterboxed into the tile).
+  This script never decodes original files itself — all file→thumbnail
+  conversion is delegated to the system thumbnailers, exactly as Thunar
+  does, so every format your system thumbnailers support works, including
+  PDFs, documents, audio covers, RAW, etc.
+- Hidden entries are skipped; folders inside the thumbnail cache itself
+  are refused; directory scans are capped (4000 entries) so huge/slow
+  folders fail fast.
 - Size handling: accepts the thumbnailer-spec pixel size (`%s`) or flavour
   names (`normal`/`large`/`x-large`/`xx-large`), clamped to 16–2048 px.
 - User-local install: no root needed for the thumbnailer itself.
 - Optional config file `~/.config/win-folder-thumbnailer/config.json`:
-  `max_images`, `request_child_thumbs`, `request_timeout`, `recursive`
-  (see `config.example.json`).
-
-Supported child types by extension: jpg/jpeg/jfif, png, webp, gif, bmp,
-tif/tiff, ico, tga, heic/heif, avif, jxl, svg, and
-mp4/mkv/webm/avi/mov/m4v/mpg/mpeg/wmv/flv/ts/ogv (subject to a thumbnailer
-existing for the type — see Issues).
+  `max_images`, `request_child_thumbs`, `request_timeout`,
+  `request_limit` (see `config.example.json`).
 
 ## Requirements
 
 - Thunar + Tumbler (tested), or another Thumbnailer1 client
 - Python 3 with Pillow and NumPy (`python3`, `python3-pil`, `python3-numpy`
   on Debian/Ubuntu); PyGObject (`python3-gi`) for D-Bus child-thumbnail
-  requests and theme lookup — without it the script still works via direct
-  decoding, just slower on first view
-- ImageMagick and FFmpeg as decode fallbacks (`imagemagick`, `ffmpeg`)
+  requests, Gio content-types/icons and theme lookup — without it the
+  script falls back to already-cached thumbnails only, then gives up
+  (icons and requests both need Gio)
+- ImageMagick (`imagemagick`) only to rasterise SVG theme icons when needed
 
 Full step-by-step installation, verification and troubleshooting:
 **[INSTALL.md](INSTALL.md)**.
@@ -60,11 +74,13 @@ Full step-by-step installation, verification and troubleshooting:
 
 1. Tumbler (Thumbnailer1) asks the script for a thumbnail of a directory
    (`inode/directory`) whenever Thunar shows large icons with thumbnails on.
-2. The script picks candidate child files (see Features), reuses or requests
-   their thumbnails, and decodes directly only if that fails.
-3. It crops each child thumbnail to the portrait tile aspect, perspective-
-   warps it into a tilted quad, and composites: folder back → shadows →
-   photos (back-most first) → flap shadow → front flap.
+2. The script seeded-shuffles the direct children (files preferred over
+   subfolders), and for each builds its Thunar-style representation:
+   cached thumbnail → D-Bus-requested thumbnail → themed icon.
+3. Thumbnails are crop-filled to the portrait tile aspect; icons are
+   trimmed and letterboxed transparently. Each tile is perspective-warped
+   into a tilted quad and composited: folder back → shadows → tiles
+   (back-most first) → flap shadow → front flap.
 4. The PNG is handed back to Tumbler, cached under the folder's URI hash,
    and displayed by Thunar like any other thumbnail.
 
@@ -117,30 +133,53 @@ Debian 13 / Thunar 4.20.2):
    (`~/Wallpapers`, `/local/diskD/deep/Pictures`), ~0.3 s per folder.
 9. **Published.** Packaged as this repository with install docs and
    screenshots.
+10. **v0.2.0 redesign — every folder previews, Thunar-mirrored.** Four real
+    folders (spreadsheets, PDFs, HTML/zips, audio) turned out to have no
+    preview at all, because v0.1 only accepted image/video files and decoded
+    some formats itself. Feedback redefined the goal: *any* folder with at
+    least one file previews, using whatever Thunar shows for each child —
+    its system thumbnail if there is one, otherwise its themed icon — so
+    all format support is inherited from the system's thumbnailers instead
+    of being re-implemented. Selection became the seeded shuffle described
+    in Features (files preferred, subfolders shown as folder icons without
+    being traversed, duplicates back-filled to guarantee the tile count),
+    the self-decoding fallback and extension lists were deleted, and the
+    script shrank accordingly. Verified on the four problem folders, a
+    PDF-only folder, icon-only and nested-only synthetic folders, and
+    end-to-end through Tumbler.
 
 ## Known issues & limitations
 
 - **Stale previews.** Thumbnails are keyed by folder URI + mtime. Replacing
-  an image's contents in place, or changing only deep subfolder contents
-  (recursive fallback), may not update the preview. Delete the folder's
+  a file's contents in place may not update the preview. Delete the folder's
   cache file (see INSTALL.md) or change the folder's entries to force it.
-- **Selection is alphabetical** (case-insensitive filename), not
-  Explorer's internal ordering and not an "interestingness" heuristic.
-  Rename files or drop a `folder.jpg` in to control the preview.
-- **Recursion is shallow**: first subfolder containing media, BFS depth ≤ 2,
-  and at most 50 subfolders examined per level; at most 4000 entries scanned
-  per directory.
+- **Selection is a seeded shuffle by folder name**, not Thunar's current
+  sort order and not an "interestingness" heuristic. Two folders with the
+  same name (different paths) get the same shuffle for the same entry
+  names; renaming the folder reshuffles. Drop a `folder.jpg` in to control
+  the preview explicitly.
+- **Subfolders are never traversed.** A subfolder's tile is its folder
+  icon only (no contents peeked, no nested previews generated); archive
+  contents are likewise not inspected (a `.zip` shows the zip icon).
+  Folders containing only subfolders therefore show fanned folder icons.
+- **Duplicate tiles by design.** When distinct representations are fewer
+  than the target count (e.g. 18 audio files → one audio icon), tiles are
+  back-filled with duplicates so the count is
+  `min(max_images, direct children)`. The manual-override case is the one
+  exception: a `folder.jpg`/`cover.jpg` shows as a single tile.
+- **Thumbnail requests are batched and capped.** Only the first
+  `request_limit` (default 12) shuffled files have missing thumbnails
+  requested per folder; later files may show their icon here even though
+  Thunar would thumbnail them when opened. Each folder can block up to
+  `request_timeout` (default 8 s) waiting — the main cost on slow shares.
+  At most 4000 direct entries are scanned per folder.
+- **Format coverage is exactly your system's.** If no installed thumbnailer
+  supports a type, its tile is the themed file icon — mirroring Thunar.
+  Animated images show the thumbnailer's single frame. Audio shows cover
+  art only if the system thumbnailer produces one for that MIME type.
 - **Parallelism is bounded by Tumbler.** Thunar aggregates visible files
   into one Thumbnailer1 job; within a job, folders are processed largely
-  sequentially. Child-thumbnail requests use the background scheduler, and
-  each folder can block up to `request_timeout` (default 8 s) waiting, which
-  is the main cost on slow network shares.
-- **Format coverage depends on your installed thumbnailers.** Unusual
-  formats with no cached thumbnail and no ImageMagick delegate are skipped.
-  GIF/animated images show a single frame. Videos use the thumbnailer's
-  frame (FFmpeg fallback seeks to 1 s, then tries the first frame).
-  MIME hints for the D-Bus request come from `mimetypes.guess_type`, so
-  exotic extensions (e.g. `.jfif`) may be sent as `application/octet-stream`.
+  sequentially. Child-thumbnail requests use the background scheduler.
 - **Appearance** is an approximation of the Windows composition, drawn
   flat: the folder shape is fixed (only its tint follows the theme), so
   non-Windows themes don't get their own folder artwork reproduced.

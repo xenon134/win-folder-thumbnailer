@@ -2,5 +2,5 @@
   "max_images": 3,
   "request_child_thumbs": true,
   "request_timeout": 8,
-  "recursive": true
+  "request_limit": 12
 }

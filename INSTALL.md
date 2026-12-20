@@ -9,25 +9,25 @@ stock `folder.thumbnailer` for your user only.
 - Thunar + Tumbler (any Thumbnailer1 client should work; Thunar is the
   tested one)
 - Python 3 with Pillow + NumPy
-- PyGObject (`python3-gi`) — used for D-Bus child-thumbnail requests and
-  reading the GTK icon theme; the script degrades to direct decoding
-  without it, just slower on first view
-- ImageMagick and FFmpeg (decode fallbacks)
+- PyGObject (`python3-gi`) — used for D-Bus child-thumbnail requests, Gio
+  content-types/icons and reading the GTK icon theme. Without it only
+  already-cached thumbnails can be used (no requests, no icon fallback)
+- ImageMagick (`imagemagick`) — only to rasterise SVG theme icons when needed
 
 Debian / Ubuntu:
 
 ```sh
 sudo apt update
 sudo apt install thunar tumbler python3 python3-pil python3-numpy \
-                 python3-gi imagemagick ffmpeg
+                 python3-gi imagemagick
 ```
 
 Fedora: `sudo dnf install thunar tumbler python3 python3-pillow python3-numpy \
-python3-gobject ImageMagick ffmpeg`
+python3-gobject ImageMagick`
 Arch: `sudo pacman -S thunar tumbler python python-pillow python-numpy \
-python-gobject imagemagick ffmpeg`
+python-gobject imagemagick`
 (other distros: the equivalents of Pillow, NumPy, PyGObject, ImageMagick,
-FFmpeg, Tumbler)
+Tumbler)
 
 You do **not** need: pip, a venv, libvips, or root for the install below.
 
@@ -85,16 +85,19 @@ and edit:
   "max_images": 3,
   "request_child_thumbs": true,
   "request_timeout": 8,
-  "recursive": true
+  "request_limit": 12
 }
 ```
 
 | Key | Meaning |
 |---|---|
-| `max_images` | Previews drawn per folder (1–3 recommended; >3 reuses the 3-image layout with the first 3) |
-| `request_child_thumbs` | Ask Tumbler to generate missing child thumbnails first (recommended). Set `false` to only reuse already-cached thumbnails / decode directly |
+| `max_images` | Tiles drawn per folder. The tile count is always `min(max_images, direct children)` (folders with any child preview; duplicates are used to fill distinct representations). Layouts exist for 1–3 tiles; >3 reuses the 3-tile layout |
+| `request_child_thumbs` | Ask Tumbler to generate missing child thumbnails first (recommended). Set `false` to only reuse already-cached thumbnails, falling back to file icons |
 | `request_timeout` | Seconds to wait for child thumbnails per folder (slow network shares: raise it; impatient browsing: lower it) |
-| `recursive` | Fall back to the first subfolder containing media when a folder has none directly |
+| `request_limit` | How many shuffled files (max) to request missing thumbnails for in one batch |
+
+(The pre-0.2 `recursive` key is ignored if present: subfolders are shown
+as folder icons and never traversed.)
 
 ## 6. Verify
 
@@ -105,8 +108,9 @@ Direct test on any folder (writes a PNG you can open):
 xdg-open /tmp/preview.png
 ```
 
-Exit code 1 = no usable media found (Thunar will show the plain folder
-icon, as intended). Debug output:
+Exit code 1 = no children (empty folder) or every representation failed
+(Thunar will show the plain folder icon). Any folder with at least one
+file or subfolder should succeed via thumbnails or icons. Debug output:
 
 ```sh
 WIN_PREVIEW_DEBUG=1 ~/.local/bin/win-folder-thumbnailer 256 ~/Pictures /tmp/preview.png
@@ -144,8 +148,9 @@ with any spaces/specials as-is.)
 - **Previews never appear, plain folders everywhere**
   - Did you restart `tumblerd` after installing (step 4)?
   - Is Thunar in icon view with thumbnails on (step 6)?
-  - Does the direct test (step 6) succeed? If it exits 1, the folder has
-    no recognisable media (see supported types in README).
+  - Does the direct test (step 6) succeed? If it exits 1, the folder is
+    empty or every child's thumbnail/icon resolution failed — run it with
+    `WIN_PREVIEW_DEBUG=1` to see which.
   - Check what Tumbler thinks it supports:
     `gdbus call ... GetSupported` and look for `inode/directory`.
 - **Old `folder.jpg` behaviour instead**
@@ -155,8 +160,9 @@ with any spaces/specials as-is.)
   `~/.local/share/thumbnailers/folder.thumbnailer` exists and restart
   `tumblerd` again.
 - **Slow on network shares**
-  Lower `request_timeout`, or set `request_child_thumbs: false` to skip
-  waiting for child thumbnails (direct decode/FFmpeg fallback still runs).
+  Lower `request_timeout` and/or `request_limit`, or set
+  `request_child_thumbs: false` to skip waiting (tiles then use cached
+  thumbnails or file icons).
 - **Want logs**
   `WIN_PREVIEW_DEBUG=1` on a direct run prints selection and D-Bus request
   results to stderr; Tumbler's own messages go to the user journal
