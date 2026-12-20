@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Windows-Explorer-style folder preview thumbnailer for Thunar/Tumbler.
+
+Used as a freedesktop .thumbnailer for inode/directory. Draws the current
+icon theme's folder (procedurally, tinted from the theme) as an open folder
+with 1-3 child thumbnails sticking out, composited between back panel and
+front flap with perspective warps.
+
+Child selection / thumbnail-cache reuse / on-demand child thumbnail
+requesting follows folderpreview by hxss (MIT,
+https://gitlab.com/hxss-linux/folderpreview), whose renderer this replaces.
+Drawing code is original Pillow work.
+
+Invocation (via .thumbnailer Exec): win-folder-thumbnailer %s %i %o %u
+Optional config: ~/.config/win-folder-thumbnailer/config.json
+  {"max_images": 3, "request_child_thumbs": true, "request_timeout": 8,
+   "recursive": true}
+"""
+
+import hashlib
+import json
+import math
+import mimetypes
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+DEBUG = bool(os.environ.get("WIN_PREVIEW_DEBUG"))
+
+
+def dbg(*a):
+    if DEBUG:
+        print("[win-folder-thumbnailer]", *a, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# config
+
+DEFAULT_CONFIG = {
+    "max_images": 3,
+    "request_child_thumbs": True,
+    "request_timeout": 8,
+    "recursive": True,
+}
+
+MANUAL_NAMES = [
+    ".folder_thumb.png", ".folder_thumb.jpg",
+    "folder.jpg", "folder.png", ".folder.jpg", ".folder.png",
+    "cover.jpg", "cover.png", ".cover.jpg", ".cover.png",
+]
+
+IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".ico", ".tga", ".heic", ".heif", ".avif", ".jxl", ".svg", ".jfif",
+}
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg",
+              ".mpeg", ".wmv", ".flv", ".ts", ".ogv"}
+MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
+FLAVORS = [("xx-large", 1024), ("x-large", 512), ("large", 256), ("normal", 128)]
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    p = Path.home() / ".config" / "win-folder-thumbnailer" / "config.json"
+    try:
+        cfg.update(json.loads(p.read_text()))
+    except Exception:
+        pass
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# child selection
+
+def is_media(p: Path):
+    return p.suffix.lower() in MEDIA_EXTS
+
+
+def sorted_media(folder: Path, cap=4000):
+    out = []
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return out
+    for e in entries[:cap]:
+        if e.name.startswith("."):
+            continue
+        try:
+            if e.is_file():
+                out.append(Path(e.path))
+        except OSError:
+            continue
+    return sorted((p for p in out if is_media(p)), key=lambda p: p.name.lower())
+
+
+def collect_children(folder: Path, cfg):
+    for name in MANUAL_NAMES:
+        p = folder / name
+        if p.is_file():
+            return [p]
+    direct = sorted_media(folder)
+    if direct:
+        return direct[: cfg["max_images"]]
+    if cfg.get("recursive"):
+        # first subfolder (sorted) that contains media, BFS depth <= 2
+        frontier = [folder]
+        for _depth in range(2):
+            nxt = []
+            for d in frontier:
+                try:
+                    subs = [Path(e.path) for e in os.scandir(d)
+                            if not e.name.startswith(".") and e.is_dir()]
+                except OSError:
+                    continue
+                for sub in sorted(subs, key=lambda p: p.name.lower())[:50]:
+                    nxt.append(sub)
+                    got = sorted_media(sub)
+                    if got:
+                        return got[: cfg["max_images"]]
+            frontier = nxt
+            if not frontier:
+                break
+    return []
+
+
+# --------------------------------------------------------------------------
+# child thumbnails: cache lookup, D-Bus request, decode fallback
+
+def thumb_cache_path(uri: str, flavor: str):
+    h = hashlib.md5(uri.encode()).hexdigest()
+    return Path.home() / ".cache" / "thumbnails" / flavor / f"{h}.png"
+
+
+def cached_thumb(path: Path, want_px: int):
+    uri = path.resolve().as_uri()
+    try:
+        src_mtime = path.stat().st_mtime
+    except OSError:
+        src_mtime = 0
+    candidates = []
+    for flavor, px in FLAVORS:
+        p = thumb_cache_path(uri, flavor)
+        if p.exists():
+            candidates.append((px, p))
+    if not candidates:
+        return None
+    # prefer smallest cache that is big enough, and not stale vs the source
+    candidates.sort()
+    for px, p in candidates:
+        if px >= want_px and p.stat().st_mtime >= src_mtime - 2:
+            return p
+    for px, p in reversed(candidates):
+        if p.stat().st_mtime >= src_mtime - 2:
+            return p
+    return candidates[-1][1]
+
+
+def flavor_for(px: int):
+    for name, fpx in reversed(FLAVORS):
+        if px <= fpx:
+            return name
+    return FLAVORS[0][0]
+
+
+def request_child_thumbs(paths, px: int, timeout: int):
+    """Ask the Thumbnailer1 D-Bus service (Tumbler) for child thumbnails."""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        gi.require_version("GLib", "2.0")
+        from gi.repository import Gio, GLib
+    except Exception as e:
+        dbg("gi unavailable:", e)
+        return
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        proxy = Gio.DBusProxy.new_sync(
+            conn, Gio.DBusProxyFlags.NONE, None,
+            "org.freedesktop.thumbnails.Thumbnailer1",
+            "/org/freedesktop/thumbnails/Thumbnailer1",
+            "org.freedesktop.thumbnails.Thumbnailer1", None)
+        state = {"handles": set(), "done": False}
+        loop = GLib.MainLoop()
+
+        def on_finished(_c, _s, _p, _i, _sig, params, _u):
+            try:
+                h = params.get_child_value(0).get_uint32()
+            except Exception:
+                return
+            if h in state["handles"]:
+                state["done"] = True
+                loop.quit()
+
+        sub = conn.signal_subscribe(
+            "org.freedesktop.thumbnails.Thumbnailer1",
+            "org.freedesktop.thumbnails.Thumbnailer1", "Finished",
+            "/org/freedesktop/thumbnails/Thumbnailer1", None,
+            Gio.DBusSignalFlags.NONE, on_finished, None)
+        uris = [p.resolve().as_uri() for p in paths]
+        mimes = [mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                 for p in paths]
+        result = proxy.call_sync(
+            "Queue", GLib.Variant("(asasssu)", (uris, mimes,
+                                                  flavor_for(px), "background", 0)),
+            Gio.DBusCallFlags.NONE, (timeout + 5) * 1000, None)
+        state["handles"].add(result.get_child_value(0).get_uint32())
+        GLib.timeout_add_seconds(timeout, lambda: (loop.quit(), False)[1])
+        if not state["done"]:
+            loop.run()
+        conn.signal_unsubscribe(sub)
+        dbg("child thumb request done:", state["done"], uris)
+    except Exception as e:
+        dbg("D-Bus child thumb request failed:", repr(e))
+
+
+def decode_child(path: Path, want_px: int):
+    """Decode a child image/video frame ourselves (fallback path)."""
+    if path.suffix.lower() in VIDEO_EXTS:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "frame.png"
+            for ss in (["-ss", "1"], []):
+                r = subprocess.run(
+                    ["ffmpeg", "-v", "error", *ss, "-i", str(path),
+                     "-frames:v", "1", "-vf", f"scale={want_px*2}:-1", str(tmp)],
+                    capture_output=True, timeout=20)
+                if r.returncode == 0 and tmp.exists():
+                    return Image.open(tmp).convert("RGB").copy()
+        return None
+    try:
+        im = Image.open(path)
+        im = ImageOps.exif_transpose(im)
+        im = im.convert("RGB")
+        im.thumbnail((want_px * 2, want_px * 2), Image.LANCZOS)
+        return im
+    except Exception:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "t.png"
+        r = subprocess.run(
+            ["magick", "convert", "-auto-orient", "-thumbnail",
+             f"{want_px*2}x{want_px*2}", f"{path}[0]", str(tmp)],
+            capture_output=True, timeout=20)
+        if r.returncode == 0 and tmp.exists():
+            return Image.open(tmp).convert("RGB").copy()
+    return None
+
+
+def get_child_image(path: Path, want_px: int):
+    c = cached_thumb(path, want_px)
+    if c:
+        try:
+            return Image.open(c).convert("RGB").copy()
+        except Exception:
+            pass
+    return decode_child(path, want_px)
+
+
+# --------------------------------------------------------------------------
+# drawing (derived from the validated prototype)
+
+def shade(c, f):
+    return tuple(max(0, min(255, round(v * f))) for v in c)
+
+
+def vgradient(size, top, bottom):
+    import numpy as np
+    w, h = size
+    t = np.linspace(0, 1, h).reshape(h, 1, 1)
+    arr = (np.array(top, float) * (1 - t) + np.array(bottom, float) * t)
+    arr = np.repeat(arr, w, axis=1).astype("uint8")
+    return Image.fromarray(arr, "RGB")
+
+
+def theme_base_color():
+    """Median colour of the current theme's folder icon."""
+    try:
+        theme = None
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio
+            theme = Gio.Settings.new("org.gnome.desktop.interface").get_string("icon-theme")
+        except Exception:
+            pass
+        if not theme:
+            ini = Path.home() / ".config" / "gtk-3.0" / "settings.ini"
+            if ini.exists():
+                for line in ini.read_text().splitlines():
+                    if line.startswith("gtk-icon-theme-name"):
+                        theme = line.split("=", 1)[1].strip()
+        theme = theme or "Windows-10-Icons"
+        roots = [Path.home() / ".local" / "share" / "icons",
+                 Path("/usr/share/icons"), Path("/usr/local/share/icons")]
+        for root in roots:
+            for sub in ("256x256/places", "128x128/places", "96x96/places",
+                        "64x64/places", "48x48/places", "scalable/places"):
+                p = root / theme / sub / "folder.png"
+                if not p.exists() and sub.startswith("scalable"):
+                    svg = root / theme / sub / "folder.svg"
+                    if svg.exists():
+                        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                            tmp = tf.name
+                        r = subprocess.run(["magick", "convert", "-resize", "256x256",
+                                            str(svg), tmp], capture_output=True, timeout=10)
+                        if r.returncode == 0:
+                            p = Path(tmp)
+                if p.exists():
+                    im = Image.open(p).convert("RGBA")
+                    im.thumbnail((128, 128))
+                    px = [c[:3] for c in im.getdata() if c[3] > 200]
+                    if px:
+                        px.sort()
+                        return px[len(px) // 2]
+    except Exception as e:
+        dbg("theme color failed:", repr(e))
+    return (240, 205, 100)
+
+
+def find_coeffs(pa, pb):
+    import numpy as np
+    matrix = []
+    for p1, p2 in zip(pa, pb):
+        matrix.append([p1[0], p1[1], 1, 0, 0, 0, -p2[0] * p1[0], -p2[0] * p1[1]])
+        matrix.append([0, 0, 0, p1[0], p1[1], 1, -p2[1] * p1[0], -p2[1] * p1[1]])
+    A = np.matrix(matrix, dtype=float)
+    B = np.array(pb).reshape(8)
+    return np.array(np.linalg.solve(A, B)).reshape(8)
+
+
+def crop_fill(img, tw, th):
+    img = img.convert("RGB")
+    scale = max(tw / img.width, th / img.height)
+    img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+    x, y = (img.width - tw) // 2, (img.height - th) // 2
+    return img.crop((x, y, x + tw, y + th))
+
+
+def rotated_quad(cx, cy, w, h, deg, skew=0.10):
+    a = math.radians(deg)
+    pts = []
+    for sx, sy in [(-1, -1), (1, -1), (1, 1), (-1, 1)]:
+        x, y = sx * w / 2, sy * h / 2
+        x += skew * (-y)
+        pts.append((cx + x * math.cos(a) - y * math.sin(a),
+                    cy + x * math.sin(a) + y * math.cos(a)))
+    return pts
+
+
+def folder_layers(S, base):
+    """Procedural open folder: returns (back, flap_shadow, front) RGBA layers."""
+    u = S / 100.0
+    back_c = base
+    front_c = shade(base, 1.16)
+
+    shape = Image.new("L", (S, S), 0)
+    d = ImageDraw.Draw(shape)
+    d.rounded_rectangle([8 * u, 26 * u, 96 * u, 88 * u], radius=4 * u, fill=255)
+    d.rounded_rectangle([6 * u, 18 * u, 34 * u, 34 * u], radius=4 * u, fill=255)
+    d.rectangle([8 * u, 26 * u, 34 * u, 34 * u], fill=255)
+    back = vgradient((S, S), shade(back_c, 1.04), shade(back_c, 0.90)).convert("RGBA")
+    back.putalpha(shape)
+
+    flap_poly = [(5 * u, 44 * u), (52 * u, 66 * u), (57 * u, 95 * u), (9 * u, 95 * u)]
+    fshape = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(fshape).polygon(flap_poly, fill=255)
+    front = vgradient((S, S), shade(front_c, 1.05), shade(front_c, 0.92)).convert("RGBA")
+    front.putalpha(fshape)
+    hl = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(hl).polygon(
+        [(5 * u, 44 * u), (10 * u, 47 * u), (13 * u, 95 * u), (9 * u, 95 * u)],
+        fill=(255, 255, 255, 70))
+    front.alpha_composite(hl)
+
+    dx, dy = -1.2 * u, 1.6 * u
+    smask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(smask).polygon([(x + dx, y + dy) for x, y in flap_poly], fill=255)
+    shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    shadow.putalpha(smask.point(lambda v: int(v * 0.20)).filter(
+        ImageFilter.GaussianBlur(max(2, S // 60))))
+    return back, shadow, front
+
+
+def render(children_images, S):
+    specs_by_n = {
+        1: [(0.56, 0.47, 0.62, 0.74, 5)],
+        2: [(0.66, 0.41, 0.54, 0.68, 10), (0.47, 0.50, 0.56, 0.72, 5)],
+        3: [(0.71, 0.37, 0.48, 0.64, 14), (0.57, 0.43, 0.50, 0.68, 9),
+            (0.42, 0.51, 0.52, 0.72, 4)],
+    }
+    specs = specs_by_n[min(3, len(children_images))]
+    back, flap_shadow, front = folder_layers(S, theme_base_color())
+    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    canvas.alpha_composite(back)
+    for (cxr, cyr, wr, hr, ang), img in zip(specs, children_images):
+        quad = rotated_quad(cxr * S, cyr * S, wr * S, hr * S, ang)
+        tw, th = max(8, int(wr * S)), max(8, int(hr * S))
+        src = crop_fill(img, tw, th)
+        msrc = Image.new("L", (tw, th), 0)
+        ImageDraw.Draw(msrc).rounded_rectangle(
+            [0, 0, tw - 1, th - 1], radius=max(2, int(0.02 * S)), fill=255)
+        coeffs = find_coeffs(quad, [(0, 0), (tw, 0), (tw, th), (0, th)])
+        m = msrc.transform((S, S), Image.PERSPECTIVE, coeffs)
+        sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        sh.putalpha(m.point(lambda v: int(v * 0.32)).filter(
+            ImageFilter.GaussianBlur(max(2, S // 45))))
+        canvas.alpha_composite(sh, (int(0.018 * S), int(0.022 * S)))
+        wimg = src.transform((S, S), Image.PERSPECTIVE, coeffs).convert("RGBA")
+        wimg.putalpha(m)
+        canvas.alpha_composite(wimg)
+    canvas.alpha_composite(flap_shadow)
+    canvas.alpha_composite(front)
+    tb = canvas.getchannel("A").getbbox()
+    if tb:
+        pad = max(2, S // 60)
+        tb = (max(0, tb[0] - pad), max(0, tb[1] - pad),
+              min(S, tb[2] + pad), min(S, tb[3] + pad))
+        canvas = canvas.crop(tb)
+    return canvas
+
+
+# --------------------------------------------------------------------------
+
+def parse_size(s):
+    flavor_px = {"normal": 128, "large": 256, "x-large": 512, "xx-large": 1024}
+    try:
+        return max(16, min(2048, int(s)))
+    except Exception:
+        return flavor_px.get(str(s).lower(), 256)
+
+
+def main(argv):
+    if len(argv) < 4:
+        print(f"usage: {argv[0]} %s %i %o [%u]", file=sys.stderr)
+        return 2
+    size = parse_size(argv[1])
+    folder = Path(argv[2])
+    output = Path(argv[3])
+    cfg = load_config()
+    dbg("args", argv, "folder", folder, "cfg", cfg)
+
+    if not folder.is_dir():
+        return 1
+    thumbs_root = (Path.home() / ".cache" / "thumbnails").resolve()
+    try:
+        if thumbs_root in folder.resolve().parents:
+            return 1
+    except Exception:
+        pass
+
+    children = collect_children(folder, cfg)
+    dbg("children", children)
+    if not children:
+        return 1
+
+    want_px = max(64, int(size * 0.6))
+    if cfg.get("request_child_thumbs"):
+        missing = [p for p in children
+                   if p.suffix.lower() in MEDIA_EXTS and not cached_thumb(p, want_px)]
+        # only request for real media files, not manual override already cached;
+        # manual names are media too, fine either way
+        if missing:
+            request_child_thumbs(missing, want_px, int(cfg.get("request_timeout", 8)))
+
+    images = []
+    for p in children:
+        im = get_child_image(p, want_px)
+        if im is not None:
+            images.append(im)
+    if not images:
+        return 1
+    dbg("decoded", len(images))
+
+    result = render(images[:3], size)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result.save(output, "PNG")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
